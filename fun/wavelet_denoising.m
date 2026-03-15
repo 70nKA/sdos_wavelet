@@ -1,6 +1,10 @@
-function [x_denoised_all, results, numWav, level, maxLev_global] = wavelet_denoising(N, x_noisy, s, waveletList, level_prctile, snr_in_dB)
+function [x_denoised_all, results, numWav, level, maxLev_global] = ...
+    wavelet_denoising(N, x_noisy, s, waveletList, level_prctile, snr_in_dB, useLevelDependent)
     %WAVELET_DENOISIONG Summary of this function goes here
-    
+    if nargin < 7 || isempty(useLevelDependent)
+        useLevelDependent = false;
+    end
+    useLevelDependent = logical(useLevelDependent);
     %PARAMETRI WAVELET DENOISINGA
     numWav = numel(waveletList);
     maxLev_all = zeros(numWav,1);
@@ -26,35 +30,64 @@ function [x_denoised_all, results, numWav, level, maxLev_global] = wavelet_denoi
         [C, L] = wavedec(x_noisy, level, wname);
         % L = [lenA_level, lenD_level, ..., lenD1, N_original]
     
-        % 5.2. Procjena sigma iz najfinije detaljne razine (D1)
-        D1 = detcoef(C, L, 1);
-        sigma = median(abs(D1)) / 0.6745;
-        T = sigma * sqrt(2*log(N));  % univerzalni threshold
-    
-        fprintf('Procjena sigma = %.4f, T = %.4f\n', sigma, T);
-    
-        % 5.3. Soft thresholding svih detaljnih koeficijenata
+       % Priprema indeksa blokova u C (A_level, D_level, ..., D1)
         C_thresh = C;
-    
-        L_cfs   = L(1:end-1);      % samo oni koji ulaze u C
+        
+        L_cfs   = L(1:end-1);      % [lenA_level, lenD_level, ..., lenD1]
         nBlocks = length(L_cfs);   % = level + 1
-    
+        
         idx_start = zeros(nBlocks,1);
         idx_end   = zeros(nBlocks,1);
-    
+        
         idx = 0;
-        for i = 1:nBlocks
-            idx_start(i) = idx + 1;
-            idx_end(i)   = idx + L_cfs(i);
-            idx = idx + L_cfs(i);
+        for iL = 1:nBlocks
+            idx_start(iL) = idx + 1;
+            idx_end(iL)   = idx + L_cfs(iL);
+            idx = idx + L_cfs(iL);
         end
-    
-        % L_cfs = [A_level, D_level, D_{level-1}, ..., D1]
-        for j = 1:level
-            kL = 2 + (level - j);    % pozicija D_j u L_cfs / C
-            Dj = C(idx_start(kL):idx_end(kL));
-            Dj_soft = wthresh(Dj, 's', T);   % soft threshold
-            C_thresh(idx_start(kL):idx_end(kL)) = Dj_soft;
+        
+        if ~useLevelDependent
+            % --- STARI NAČIN: jedan T za sve razine (Donoho iz D1) ---
+            D1 = detcoef(C, L, 1);
+            sigma = median(abs(D1)) / 0.6745;
+            T = sigma * sqrt(2*log(N));  % univerzalni threshold
+        
+            fprintf('Globalni prag: sigma = %.4f, T = %.4f\n', sigma, T);
+        
+            % Soft thresholding svih detaljnih koeficijenata s istim T
+            for j = 1:level
+                kL = 2 + (level - j);    % pozicija D_j u L_cfs / C
+                Dj = C(idx_start(kL):idx_end(kL));
+                Dj_soft = wthresh(Dj, 's', T);
+                C_thresh(idx_start(kL):idx_end(kL)) = Dj_soft;
+            end
+        
+        else
+            % --- NOVI NAČIN: level-dependent pragovi T_j ---
+            T_levels = zeros(level,1);
+            alpha    = 0.7;   % < 1 -> slabiji prag na grubim razinama, podešljivo
+        
+            for j = 1:level
+                kL = 2 + (level - j);   % indeks u L_cfs/C koji odgovara D_j
+                Dj = C(idx_start(kL):idx_end(kL));
+        
+                sigma_j = median(abs(Dj)) / 0.6745;
+                Nj      = numel(Dj);
+                Tj_base = sigma_j * sqrt(2*log(Nj));
+        
+                scale_j = alpha^(j-1);  % j=1 -> 1, j=2 -> alpha, j=3 -> alpha^2, ...
+                Tj      = Tj_base * scale_j;
+        
+                T_levels(j) = Tj;
+        
+                Dj_soft = wthresh(Dj, 's', Tj);
+                C_thresh(idx_start(kL):idx_end(kL)) = Dj_soft;
+            end
+        
+            fprintf('Level-dependent pragovi T_j (alpha = %.2f):\n', alpha);
+            for j = 1:level
+                fprintf('  razina %d: T = %.4f\n', j, T_levels(j));
+            end
         end
     
         % 5.4. Rekonstrukcija
